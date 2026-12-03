@@ -52,7 +52,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from vptq.tools.quantize.hadamard import (
-    block_diag, fold_gain, hadamard_matrix, left_rot, right_rot,
+    block_diag, block_hadamard_matrix, fold_gain, left_rot, right_rot,
 )
 
 logging.basicConfig(
@@ -88,7 +88,9 @@ def is_expert_leaf(name: str, leaves) -> bool:
 
 
 def rotate_ckpt(args):
-    R = hadamard_matrix(args.dim, seed=args.seed)
+    # 用户指定:可融合旋转用**分块 Hadamard(blocksize=32, seed 0)**,
+    # 与 ct32 tile(32x32)对齐;wrap 路线 2026-10-12 起已验证同一派生源
+    R = block_hadamard_matrix(args.dim, block=32, seed=args.seed)
     HC = args.hc_mult
     R_blk = block_diag(R, HC)
 

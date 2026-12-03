@@ -55,9 +55,9 @@ python -m vptq --model=... --chat
    - `run.py` 关键参数：`--scope all,attn,router,shared,experts`（支持混合位宽分批量化）、`--layer-range` / `--expert-range`（多进程分片，每进程绑一卡）、已有权重自动跳过（天然断点续跑）。逐矩阵落盘到 `.parts/` 目录，全部完成后合并。
 3. `vptq/tools/deepseek_v4/`：DeepSeek-V4-Flash 的 NPU/CPU 适配 —— `kernels_torch.py`（tilelang kernel 的纯 torch 等价：sparse_attn / hc_split_sinkhorn / hadamard 等）、`model.py`（vendored 自 DeepSeek-AI inference/model.py，Apache-2.0）、`loader.py`（层驻留 `cpu`/`stream`/`map` 三模式）、`collect_hessian.py`。256 个路由专家的 Hessian 相互独立（`ffn.experts.N.mlp_in` / `.w2`）。
 
-### 根目录 shell 脚本（当前分支的实验工作流）
+### 根目录 shell 脚本（2026-12-01 清理后仅剩最终版）
 
-`quantize_dsv4_experts*.sh` 系列：DeepSeek-V4 专家量化一键启动 —— 8 卡分片（每卡 32 专家 × 43 层）+ 看门狗（进程被杀后自动重启）+ `.parts` 逐矩阵落盘（重启零损失）。`start|status|stop` 子命令。脚本幂等，直接重跑即续跑。各变体对应不同量化方案（tile16 / tile16_rot / tile16_dualnorm / nores 等），关键参数写在脚本头注释。`topup_rpmix.sh` / `calib_collect.sh` 为 Hessian 补采与校准采集；`watchdog_check.sh` 是 cron 调用的元看门狗。
+`quantize_dsv4_final.sh`：唯一保留的一键脚本，子命令 `collect|quantize|rebuild|assemble|all|status|stop`。最终配置：wrap 可吸收旋转（`--wrap-rotation`，R=分块 32 随机 Hadamard）+ out-dim 归一化（`--row-fp8`）+ 32×32 tile（`--row-tile 32 --col-tile 32`）+ 基线采集机制（无 token-floor）+ 无列置换 perm。阶段状态落盘 `/tmp/dsv4_final_state/*.done`，幂等续跑。历史实验脚本（tile16/t32x32/rf32wfb 谱系、pipeline_*、day/night 看门狗等）已于 2026-12-01 删除，需要时 `git checkout` 恢复；谱系说明见 `SHELL_INDEX.md`。
 
 会话级工作状态与实验线索记录在根目录 `SESSION_CONTEXT_*.md`（非代码，交接用）。
 

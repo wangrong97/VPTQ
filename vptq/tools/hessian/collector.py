@@ -273,6 +273,7 @@ class HessianCollector:
         accum_device: Optional[torch.device] = None,
         linear_types: Tuple[type, ...] = (nn.Linear,),
         token_caps: Optional[callable] = None,
+        input_rotation: Optional[callable] = None,
     ):
         self.model = model
         self.accum_dtype = accum_dtype
@@ -282,6 +283,12 @@ class HessianCollector:
             accum_device = default_device()
         self.accum_device = accum_device
         self.linear_types = linear_types
+        # Optional per-group input rotation: callable(group_key, dim)
+        # -> bool. When True the hook rotates the captured input
+        # x -> x @ wrap_rotation(dim) BEFORE accumulation, so the
+        # on-disk Hessian is already R^T H R (wrap-mode direct
+        # collection — no post-hoc transform at quantize load time).
+        self.input_rotation = input_rotation
         # Optional per-group token cap: callable(group_key) -> int or
         # None. Groups at/above their cap stop accumulating (top-up mode:
         # cold experts collect until the floor, everything else is frozen
@@ -345,6 +352,16 @@ class HessianCollector:
             x = inputs[0]
             if not isinstance(x, torch.Tensor) or x.dim() < 2:
                 return
+            if self.input_rotation is not None and self.input_rotation(
+                group_key, x.shape[-1]
+            ):
+                # 直接采集带旋转:统计的是 x@R 的二阶矩,落盘即 RᵀHR。
+                # fp32 域做旋转,与累积精度一致;分块实现见 hadamard.py。
+                from vptq.tools.quantize.hadamard import (
+                    apply_wrap_rotation,
+                )
+
+                x = apply_wrap_rotation(x.detach().float())
             group = self.accumulators[layer_idx]
             group_dim = getattr(module, "_vptq_group_dim", None)
             if group_dim is not None:
@@ -409,6 +426,8 @@ class HessianCollector:
         group = self.accumulators[layer_idx]
         restored = []
         for key, entry in payload.items():
+            if key.startswith("__"):
+                continue        # 保留键(如 __rotation__ 标记),非分组
             if self.token_caps is not None:
                 cap = self.token_caps(key)
                 if cap is not None and entry["n_tokens"] >= cap:
@@ -478,6 +497,7 @@ class HessianCollector:
         center: bool = False,
         extra_meta: Optional[dict] = None,
         prev_payload: Optional[dict] = None,
+        rotation_marker: Optional[str] = None,
     ) -> None:
         """Write per-layer Hessian files and a meta.json.
 
@@ -531,6 +551,10 @@ class HessianCollector:
                         hessian, damp=damp
                     )
                 payload[group_key] = entry
+            if rotation_marker:
+                # 保留键(双下划线前缀,非 group):HessianStore 读入时
+                # 据此跳过 RᵀHR —— 落盘的 H 已是旋转后的。
+                payload["__rotation__"] = rotation_marker
             path = os.path.join(output_dir, f"layer_{idx:04d}.pt")
             n_recomputed = len(payload) - n_carried
             if n_recomputed == 0 and prev_payload is not None:

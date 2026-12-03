@@ -117,3 +117,36 @@ def wrap_rotation(dim: int, seed: int = 0,
                 dim, block=block, seed=seed
             )
     return _WRAP_R_CACHE[key]
+
+
+_APPLY_BLOCK_CACHE: dict = {}
+
+
+def apply_wrap_rotation(
+    x: torch.Tensor, seed: int = 0, block: int = WRAP_BLOCK
+) -> torch.Tensor:
+    """x @ wrap_rotation(x.shape[-1]) —— 分块实现,不做稠密 d×d 乘法。
+
+    分块对角结构使乘积退化为 k 个独立 32×32 小乘法:
+    (..., k, 1, 32) @ (k, 32, 32)。用于 Hessian 采集侧的输入旋转
+    (钩子内 x -> x @ R,落盘即 RᵀHR),与 HessianStore 读入侧的
+    R = wrap_rotation(dim) 逐位一致(同一派生源、同一 seed)。
+    """
+    d = x.shape[-1]
+    if block is None or d % block != 0:
+        return x @ wrap_rotation(d, seed=seed, block=block)
+    key = (d, seed, block)
+    if key not in _APPLY_BLOCK_CACHE:
+        R = wrap_rotation(d, seed=seed, block=block)      # (d, d)
+        k = d // block
+        _APPLY_BLOCK_CACHE[key] = torch.stack(
+            [
+                R[i * block : (i + 1) * block,
+                  i * block : (i + 1) * block]
+                for i in range(k)
+            ]
+        )                                                  # (k, b, b)
+    blocks = _APPLY_BLOCK_CACHE[key].to(device=x.device, dtype=x.dtype)
+    k = d // block
+    xr = x.reshape(*x.shape[:-1], k, 1, block)
+    return (xr @ blocks).reshape(x.shape)

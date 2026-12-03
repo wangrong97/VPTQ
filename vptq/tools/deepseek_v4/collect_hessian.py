@@ -49,6 +49,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vptq.deepseek_v4.hessian")
 
+# 层文件里旋转标记的取值(保留键 __rotation__):量化侧 HessianStore
+# 读到此值即认为 H 已是 RᵀHR,跳过 RᵀHR 变换
+ROT_MARKER = "wrap-block32-seed0"
+rot_gate = None            # main() 里按 --wrap-rotation 赋值
+
 
 def parse_args():
     p = argparse.ArgumentParser(
@@ -100,6 +105,19 @@ def parse_args():
         action="store_true",
         help="Also compute inverse Hessians (expensive for 256 experts "
         "per layer; default off).",
+    )
+    p.add_argument(
+        "--wrap-rotation",
+        action="store_true",
+        help=(
+            "Collect Hessians ALREADY wrap-rotated: hooked inputs are "
+            "rotated in-hook (x -> x @ wrap_rotation(dim), block 32 "
+            "seed 0 — same derivation as run.py's W side), so the "
+            "on-disk H is R^T H R and HessianStore skips the transform "
+            "at load (files carry __rotation__=wrap-block32-seed0). "
+            "Rotated and raw layer files cannot be mixed in one "
+            "output-dir (top-up validates this)."
+        ),
     )
     p.add_argument("--damp", type=float, default=0.01)
     p.add_argument(
@@ -455,7 +473,8 @@ def _scan_layers(output_dir: str, token_floor: int):
             under = {
                 k: entry["n_tokens"]
                 for k, entry in payload.items()
-                if _EXPERT_KEY_RE.match(k)
+                if not k.startswith("__")
+                and _EXPERT_KEY_RE.match(k)
                 and entry["n_tokens"] < token_floor
             }
             if under:
@@ -476,6 +495,24 @@ def main():
         layer_range = (int(start), int(end))
 
     topup = args.token_floor > 0
+    # wrap 模式直接旋转采集:钩子内 x -> x @ wrap_rotation(dim),
+    # 落盘即 RᵀHR;层文件带 __rotation__ 标记,量化侧读入时据此跳过变换。
+    # gate 与 HessianStore 读入侧同一判定(is_rotated_group, wrap=True):
+    # mlp_in(4096)+ 每专家 w2(2048)。
+    global rot_gate
+    if args.wrap_rotation:
+        from vptq.tools.quantize.hessian_io import is_rotated_group
+
+        rot_gate = (
+            lambda key, dim: is_rotated_group(key, wrap=True)
+        )
+        logger.info(
+            "wrap-rotation collection: hooked inputs rotated in-hook "
+            "(mlp_in 4096 / per-expert w2 2048); on-disk H is already "
+            "R^T H R (marker %s)", ROT_MARKER,
+        )
+    else:
+        rot_gate = None
     if args.data_file and topup:
         p_error = "--data-file is baseline collection only (all groups "
         p_error += "hooked, no floor); use a plain RedPajama dir to top up"
@@ -539,12 +576,18 @@ def main():
         # (no padding); main (meta/forward) expects a (n, seqlen) tensor
         samples = torch.tensor(samples, dtype=torch.long)
 
+    # Kick off NFS page-cache prefetch (background thread) before model
+    # construction overlaps with weight loading, so safe_open hits cache
+    from vptq.tools.deepseek_v4.loader import prefetch_weights
+    prefetch_weights(args.ckpt)
+
     model = build_model(
         args.ckpt,
         max_batch_size=args.batch_size,
         max_seq_len=args.max_seq_len,
         device=args.device if args.residency == "map" else "cpu",
         n_layer_limit=args.n_layer_limit,
+        skip_mtp=True,   # 0731 DSpark MTP 结构与 vendored 不符;采集不走 mtp
     )
 
     if args.residency == "map":
@@ -666,6 +709,7 @@ def main():
             accum_device=torch.device("cpu"),
             linear_types=(Linear,),
             token_caps=cap_fn if topup else None,
+            input_rotation=rot_gate,
         )
         if topup:
             t_restore = time.time()
@@ -675,6 +719,16 @@ def main():
                 map_location="cpu",
             )
             t_open = time.time()
+            # 旋转一致性:磁盘上的 H 与本次采集模式必须同侧,
+            # 原始/旋转混采会得到错误的累积统计
+            prev_rot = prev.get("__rotation__")
+            want_rot = ROT_MARKER if args.wrap_rotation else None
+            if prev_rot != want_rot:
+                raise SystemExit(
+                    f"layer_{idx:04d}.pt 旋转标记 {prev_rot!r} 与本次"
+                    f"采集模式 {want_rot!r} 不一致;原始/旋转 Hessian "
+                    "不能混采续跑,请换全新 --output-dir"
+                )
             restored = collector.restore_state(idx, prev)
             logger.info(
                 "layer %d: restore open %.0fs, restore_state %.0fs",
@@ -732,6 +786,9 @@ def main():
                     "last_layer_still_pending": len(pending),
                 }
             }
+        if args.wrap_rotation:
+            extra_meta = dict(extra_meta or {})
+            extra_meta["hessian_rotation"] = ROT_MARKER
         collector.remove_hooks()
         # hand the save to the worker thread; the collector reference
         # moves with the job and dies when it ends (collector.save pops
@@ -748,6 +805,7 @@ def main():
                 damp=args.damp,
                 extra_meta=m,
                 prev_payload=p,
+                rotation_marker=ROT_MARKER if args.wrap_rotation else None,
             )
             if upload_pool is not None:
                 _submit_upload(f"layer_{i:04d}.pt")

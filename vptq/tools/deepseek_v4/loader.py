@@ -84,7 +84,8 @@ class ShardedWeightLoader:
             del x
 
     def load(
-        self, model: Transformer, strict: bool = True, workers: int = 16
+        self, model: Transformer, strict: bool = True, workers: int = 16,
+        ignore_prefixes: tuple = (),
     ) -> None:
         """Load all shards, several in parallel.
 
@@ -95,11 +96,22 @@ class ShardedWeightLoader:
         never finish loading. Shards touch disjoint parameters, so
         loading them concurrently is race-free; the keep-alive stays on
         the main thread (NPU ops are issued from one thread only).
-        """
+
+        ignore_prefixes: checkpoint tensors whose names start with one
+        of these prefixes are skipped (both from strict "unexpected
+        tensors" errors and from the "missing tensors" check) — used
+        with skip_mtp=True to tolerate DSpark draft tensors in the
+        checkpoint that have no matching module in the model."""
         params = dict(model.named_parameters())
+
+        def ignored(name: str) -> bool:
+            return any(name.startswith(p) for p in ignore_prefixes)
+
         # name -> shard file
         shards: Dict[str, List[str]] = {}
         for name, shard in self.weight_map.items():
+            if ignored(name):
+                continue
             shards.setdefault(shard, []).append(name)
         loaded = set()
         lock = threading.Lock()
@@ -114,6 +126,9 @@ class ShardedWeightLoader:
                     raise KeyError(
                         f"unexpected tensors in {shard}: {names[:4]}..."
                     )
+                return 0
+            if all(ignored(n) for n in names):
+                logger.info("skip shard %s (all tensors ignored)", shard)
                 return 0
             with safe_open(path, framework="pt", device="cpu") as f:
                 for name in hits:
@@ -144,6 +159,83 @@ class ShardedWeightLoader:
             raise KeyError(f"missing tensors: {sorted(missing)[:8]}...")
 
 
+def prefetch_weights(ckpt_dir: str, index_name: str = "model.safetensors.index.json",
+                     workers: int = 8):
+    """Prefetch safetensors shards into the Linux page cache (multi-threaded).
+
+    Uses `workers` parallel threads (default 8) to read shards concurrently,
+    saturating NFS aggregate bandwidth (~2-4 GB/s with 8 connections vs
+    ~170 MB/s single-threaded). This keeps the page cache ahead of the
+    16-thread ShardedWeightLoader, which can consume at 7+ GB/s from cache.
+
+    The 2.2TB machine RAM comfortably holds the full 543-567GB checkpoint
+    alongside the existing ~1.4TB page cache.
+
+    Safe to call before build_model; returns immediately (background threads).
+    """
+    import ctypes
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    index_path = os.path.join(ckpt_dir, index_name)
+    if not os.path.exists(index_path):
+        logger.warning("prefetch: index not found at %s, skipping", index_path)
+        return
+
+    with open(index_path) as f:
+        weight_map = json.load(f)["weight_map"]
+    shards = sorted(set(weight_map.values()))
+
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    POSIX_FADV_WILLNEED = 3
+    total_bytes = sum(
+        os.path.getsize(os.path.join(ckpt_dir, s))
+        for s in shards if os.path.exists(os.path.join(ckpt_dir, s))
+    )
+    progress = {"done": 0, "bytes": 0}
+    lock = threading.Lock()
+
+    def _prefetch_one(shard: str):
+        path = os.path.join(ckpt_dir, shard)
+        if not os.path.exists(path):
+            return 0
+        size = os.path.getsize(path)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            libc.posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED)
+            remaining = size
+            while remaining > 0:
+                chunk = min(remaining, 64 << 20)
+                data = os.read(fd, chunk)
+                if not data:
+                    break
+                remaining -= len(data)
+                del data
+        finally:
+            os.close(fd)
+        with lock:
+            progress["done"] += 1
+            progress["bytes"] += size
+            if progress["done"] % 4 == 0 or progress["done"] == len(shards):
+                logger.info(
+                    "prefetch: %d/%d shards (%.1f/%.1f GB)",
+                    progress["done"], len(shards),
+                    progress["bytes"] / 1e9, total_bytes / 1e9)
+        return size
+
+    def _run():
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_prefetch_one, shards))
+        logger.info("prefetch: done, %d shards, %.1f GB total",
+                    len(shards), total_bytes / 1e9)
+
+    t = threading.Thread(target=_run, daemon=True, name="nfs-prefetch")
+    t.start()
+    logger.info("prefetch: started %d workers for %d shards (%.1f GB) in %s",
+                workers, len(shards), total_bytes / 1e9, ckpt_dir)
+    return t
+
+
 def build_model(
     ckpt_dir: str,
     max_batch_size: int = 1,
@@ -151,11 +243,20 @@ def build_model(
     device: str = "cpu",
     strict: bool = True,
     n_layer_limit: Optional[int] = None,
+    skip_mtp: bool = False,
 ) -> Transformer:
     """Construct the Transformer on CPU and load sharded BF16 weights.
 
     With `n_layer_limit`, only the first decoder layers are built and
-    loaded (strict is relaxed automatically)."""
+    loaded (strict is relaxed automatically).
+
+    With `skip_mtp`, MTP (multi-token-prediction) modules are dropped
+    after construction: 0731's published checkpoint carries a DSpark
+    draft structure (main_proj/markov_head/...) that does not match
+    the vendored plain-MTP parameter names, so strict loading would
+    raise KeyError. Hessian collection and probe measurement never
+    drive model.mtp (streamed_forward walks model.layers only), so
+    dropping it is safe for those paths."""
     args = model_args_from_config(
         os.path.join(ckpt_dir, "inference", "config.json"),
         max_batch_size=max_batch_size,
@@ -170,11 +271,17 @@ def build_model(
         model = Transformer(args)
     finally:
         torch.set_default_dtype(prev_dtype)
+    if skip_mtp and len(getattr(model, "mtp", [])) > 0:
+        logger.info("skip_mtp: dropping %d MTP modules (DSpark ckpt "
+                    "incompatible with plain-MTP names; not needed "
+                    "for collection/measurement)", len(model.mtp))
+        model.mtp = torch.nn.ModuleList()
     keepalive = None
     if device not in ("cpu", None):
         keepalive = torch.device(device)
     ShardedWeightLoader(ckpt_dir, keepalive_device=keepalive).load(
-        model, strict=strict and n_layer_limit is None
+        model, strict=strict and n_layer_limit is None,
+        ignore_prefixes=("mtp.",) if skip_mtp else (),
     )
     model.eval()
     return model

@@ -741,7 +741,10 @@ def vptq_quantize(
         ),
         proxy_error=proxy.item(),
         mse=mse.item(),
-        group_num=config.group_num,
+        # col_tile 改造后 QuantConfig 无 group_num 字段:
+        # 由 in_f/col_tile 推导(_num_col_groups),w1/w3(in=4096)与
+        # w2(in=2048)得到同一 tile 几何(32x32)
+        group_num=_num_col_groups(config, in_f),
         row_tile=config.row_tile,
     )
 
@@ -866,7 +869,8 @@ def vptq_quantize_joint(
                 ),
                 proxy_error=proxy.item(),
                 mse=mse.item(),
-                group_num=config.group_num,
+                # col_tile 改造后 QuantConfig 无 group_num 字段,由 in_f 推导
+                group_num=_num_col_groups(config, in_f),
                 row_tile=config.row_tile,
             )
         )

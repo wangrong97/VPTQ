@@ -124,6 +124,7 @@ class HessianStore:
         self.identity_dims = identity_dims
         self._cache_idx: Optional[int] = None
         self._cache: Optional[Dict[str, dict]] = None
+        self._cache_rot: Optional[str] = None
         self.R: Optional[torch.Tensor] = None
         if rotation_path:
             if self.wrap:
@@ -150,6 +151,14 @@ class HessianStore:
             path = os.path.join(self.dir, f"layer_{layer_idx:04d}.pt")
             logger.info("loading %s", path)
             self._cache = torch.load(path, weights_only=False)
+            # 采集侧直接旋转的层文件带 __rotation__ 保留键:读入的 H
+            # 已是 RᵀHR,本侧不再做变换(pop 掉避免被当成 group)
+            self._cache_rot = self._cache.pop("__rotation__", None)
+            if self._cache_rot:
+                logger.info(
+                    "layer %d: on-disk H already rotated (%s); "
+                    "skipping RᵀHR at load", layer_idx, self._cache_rot,
+                )
             self._cache_idx = layer_idx
         return self._cache
 
@@ -176,6 +185,18 @@ class HessianStore:
             )
             return torch.eye(n), None
         H, inv = entry["hessian"], entry.get("inv_hessian")
+        # 采集侧已直接旋转(层文件 __rotation__ 标记):H 落盘即 RᵀHR。
+        # 此时量化必须同样开旋转(W 侧 W@R),否则坐标系错配,直接报错
+        # 而不是静默给出错误的量化。
+        if getattr(self, "_cache_rot", None) == "wrap-block32-seed0":
+            if self.R is None:
+                raise RuntimeError(
+                    "layer file was collected WITH wrap rotation "
+                    "(__rotation__=wrap-block32-seed0) but quantize "
+                    "did not enable rotation; pass --wrap-rotation "
+                    "(W side) — the H transform is skipped automatically"
+                )
+            return H, inv
         # wrap 模式可以不依赖 rotation 文件：R 一律按输入维派生
         # (wrap_rotation(dim, seed=0)，跨进程逐位一致)。DSV4 的 wrap 走
         # 文件 R 校验路径（self.R 非 None），行为不变。

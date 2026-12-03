@@ -1,0 +1,341 @@
+# -------------------------------------------------------------------------
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License. --------------------------------------------------------------------------
+"""Export VPTQ tile 方案量化产物 → vq2_mixed_gs32 source-v3 checkpoint。
+
+输入:源 BF16 ckpt + run.py 的量化产物(.parts / quant_layer 文件)+
+     fallback_list.json(full / down_only)。
+输出:vllm-ascend(work/eplb/vllm-ascend,vq2a8 分支)可直接部署的
+     source-v3 目录(再经 tools/repack_vq2a8_non_routed.py --quantize-fp8
+     即为最终交付格式)。
+
+v3 契约(与 vllm_ascend/quantization/methods/w2a8/vq2a8_gs32_format.py
+及参考 checkpoint ...-vq2a8-mixed-gs32-repack 逐字段核对):
+
+  vq2_mixed_gs32/layer_NN.safetensors
+    layers.N.ffn.experts.E.w13.packed_indices  U8   [N/32, K/16, 16, 8]
+    layers.N.ffn.experts.E.w13.codebooks       F8E4M3 [N/32, K/32, 16, 2]
+    layers.N.ffn.experts.E.w13.out_dim_scale   U64  [N](低 32 位 = fp32 位型)
+    layers.N.ffn.experts.E.w13.perm            I32  [N](identity)
+    (w2 同理;回退专家字段为 weight U8 [N,K/2] + scale E8M0 [N,K/32])
+  rest/rest-model-*.safetensors    非路由权重(BF16 原名原字节)
+  model.safetensors.index.json     根索引(experts→层文件,其余→rest/)
+  quant.json / config.json(quantization_config: vq2a8 / v3)
+
+布局映射(本仓库 tile 方案 → v3):
+  * 我们的 tile 枚举是 group-major(K-major):tile = k_tile*(N/32)+n_tile;
+    v3 是 N-major —— permute 完成;
+  * w13 = w1(gate)tiles 在前 + w3(up)tiles 在后 = natural_gate_then_up;
+  * packed_indices:indices[t] (cols, nvec) 转成行对主序,每字节两个
+    4bit 索引(低 nibble = 偶数列,LSB-first 同 pack_index 约定);
+  * out_dim_scale = QuantizedWeight.row_scale(fp32 位型放 int64 低 32 位);
+  * 回退专家(absorbed 路线):W 已在吸收基,直接 MXFP4 ceil_x(7.25)编码;
+    rest/fallback 全部取自 --ckpt 吸收版 ckpt(attention 等已折叠旋转)。
+
+自检(--self-check k):抽样专家用「v3 字段→稠密」对比
+「QuantizedWeight→稠密」参考解码 —— 信息相同,必须逐位一致(验证布局
+数学)。上线前仍建议跑 vllm 侧 tools/inspect_vq2a8_checkpoint.py +
+1 token 冒烟(核对 nibble 顺序 / E8M0 偏置两侧约定一致)。
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+
+import torch
+from safetensors.torch import load_file, save_file
+
+from vptq.tools.quantize.hadamard import apply_wrap_rotation  # noqa: F401(absorbed 路线不再使用,保留导入以防外部引用)
+from vptq.tools.quantize.mxfp4_ceilx import mxfp4_ceilx_encode
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+)
+logger = logging.getLogger("vptq.quantize.export_vq2a8")
+
+V = 2           # tile 方案向量长(v3 codebooks 末维)
+TILE = 32
+
+# DeepSeek-V4-Flash 投影几何(N=out 行,K=in 列)
+PROJ = {
+    "w13": (("w1", "w3"), 2 * 2048, 4096),   # gate 行在前,up 行在后
+    "w2": (("w2",), 4096, 2048),
+}
+
+
+# ---------------------------------------------------------------- 加载
+def load_quant_weights(quant_dir, layer, expert):
+    """读某专家 w1/w2/w3 的 QuantizedWeight:.parts 单矩阵文件优先,
+    合并的 quant_layer_XXXX.pt 兜底(parts 是逐矩阵落盘的规范形态)。"""
+    merged_path = os.path.join(quant_dir, f"quant_layer_{layer:04d}.pt")
+    parts_dir = merged_path + ".parts"
+    blob = None
+    if os.path.isdir(parts_dir):
+        blob = {}
+        for w in ("w1", "w2", "w3"):
+            pf = os.path.join(parts_dir, f"ffn.experts.{expert}.{w}.pt")
+            if os.path.exists(pf):
+                blob[w] = torch.load(pf, weights_only=False, mmap=True)
+    elif os.path.exists(merged_path):
+        blob = torch.load(merged_path, weights_only=False, mmap=True)
+    if not blob:
+        raise SystemExit(f"缺少量化产物:layer {layer} expert {expert}")
+    return blob
+
+
+def _read_bf16(wmap, ckpt, key):
+    from safetensors import safe_open
+    with safe_open(os.path.join(ckpt, wmap[key]),
+                   framework="pt") as f:
+        return f.get_tensor(key).float()
+
+
+# ---------------------------------------------------------------- vq2 字段
+def _nibble_pack(idx_tp):
+    """idx_tp (16 行对, 32 列) uint16 4bit → (16, 16) 字节。
+    低 nibble = 偶数列(LSB-first,与 pack_index 一致)。"""
+    x = idx_tp.to(torch.int32)
+    return (x[:, 0::2] | (x[:, 1::2] << 4)).to(torch.uint8)
+
+
+def _vq_fields(qw_list, n_in):
+    """qw_list:沿 N 维拼接的 QuantizedWeight 列表。
+    返回 (codebooks, packed_indices, out_dim_scale),N-major tile。"""
+    k_tiles = n_in // TILE
+    cb_grids, pk_grids, scales = [], [], []
+    for qw in qw_list:
+        T, k, v = qw.centroids.shape
+        if v != V or k != 16:
+            raise SystemExit(f"tile 方案不匹配:k={k} v={v}(要求 16/{V})")
+        n_tiles = T // k_tiles
+        if n_tiles * k_tiles != T:
+            raise SystemExit(f"tile 数 {T} 不能整除 {k_tiles} 列组")
+        cb = qw.centroids.view(k_tiles, n_tiles, k, v)   # K-major 网格
+        cb_grids.append(cb)
+        per = torch.stack([
+            _nibble_pack(qw.indices[t].t()) for t in range(T)
+        ])                                                # (T,16,16) 字节
+        pk_grids.append(per.view(k_tiles, n_tiles, 16, 16))
+        s = qw.row_scale
+        if s is None or not bool((s > 0).all()):
+            raise SystemExit("row_scale 缺失或非正(需要 --row-fp8)")
+        scales.append(s.float())
+    codebooks = torch.cat(cb_grids, dim=1).permute(
+        1, 0, 2, 3).contiguous()            # (N/32, K/32, 16, 2)
+    # (N/32, K/32, 16行对, 16字节) → 每 tile 的 32 列拆成两个 K/16 组:
+    # 字节 [8g, 8g+8) 覆盖列 [16g, 16g+16)
+    packed = torch.cat(pk_grids, dim=1).permute(
+        1, 0, 2, 3)                         # (N/32, K/32, 16, 16)
+    n_t = packed.shape[0]
+    packed = (packed.view(n_t, k_tiles, 16, 2, 8)
+              .permute(0, 1, 3, 2, 4)
+              .reshape(n_t, k_tiles * 2, 16, 8)
+              .contiguous())                # (N/32, K/16, 16, 8)
+    scale = torch.cat(scales)
+    ods = _scale_to_u64(scale)
+    return codebooks, packed, ods
+
+
+def _scale_to_u64(scale):
+    """fp32 scale → int64(低 32 位 = fp32 位型,高位 0)。"""
+    ods = (scale.view(torch.int32).to(torch.int64)
+           & 0xFFFFFFFF)
+    if bool((ods >> 32).any()) or bool((ods < 0).any()):
+        raise SystemExit("scale 位型越界")
+    return ods
+
+
+def _u64_to_scale(ods):
+    return (ods & 0xFFFFFFFF).to(torch.int32).view(torch.float32)
+
+
+def _mxfp4_fields(W):
+    """W:吸收域 (out,in) fp32 → MXFP4 ceil_x 编码(absorbed 路线:权重已在
+    旋转基,不再做任何旋转)。"""
+    codes, scale = mxfp4_ceilx_encode(W.detach().float())
+    return codes.contiguous(), scale.contiguous()
+
+
+# ---------------------------------------------------------------- 自检解码
+def _decode_vq(cb, pk, ods, n_out, n_in):
+    """自检解码:v3 字段 → 稠密(乘回 row_scale)。"""
+    b = pk.long()
+    # 每字节两索引:低 nibble = 偶数列 → 组内 16 列
+    idx_g = torch.stack([b & 0xF, b >> 4], dim=-1).reshape(
+        *pk.shape[:-1], 16)                  # (N/32, K/16, 16, 16)
+    out = torch.empty(n_out, n_in, dtype=torch.float32)
+    for n in range(pk.shape[0]):
+        for k_t in range(n_in // TILE):
+            ii = torch.cat([idx_g[n, 2 * k_t], idx_g[n, 2 * k_t + 1]],
+                           dim=1)                        # (16, 32)
+            vals = cb[n, k_t].float()[ii]                # (16,32,2)
+            out[n * TILE:(n + 1) * TILE,
+                k_t * TILE:(k_t + 1) * TILE] = \
+                vals.permute(0, 2, 1).reshape(TILE, TILE)
+    return out * _u64_to_scale(ods)[:, None]
+
+
+def _decode_ref(qw_list, n_in):
+    """参考解码:直接从 QuantizedWeight(K-major,行对主序)。"""
+    k_tiles = n_in // TILE
+    parts = []
+    for qw in qw_list:
+        T = qw.indices.shape[0]
+        n_tiles = T // k_tiles
+        m = torch.empty(n_tiles * TILE, n_in, dtype=torch.float32)
+        for t in range(T):
+            k_t, n_t = t // n_tiles, t % n_tiles
+            vals = qw.centroids[t].float()[
+                qw.indices[t].long()]                     # (cols,nvec,v)
+            m[n_t * TILE:n_t * TILE + TILE,
+              k_t * TILE:(k_t + 1) * TILE] = \
+                vals.permute(1, 2, 0).reshape(TILE, TILE)
+        parts.append(m * qw.row_scale.float()[:, None])
+    return torch.cat(parts, 0)
+
+
+# ---------------------------------------------------------------- 主流程
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--quant-dir", required=True)
+    p.add_argument("--fallback-list", required=True)
+    p.add_argument("--output", required=True, help="全新目录(不可已存在)")
+    p.add_argument("--layer-range", default="0:43")
+    p.add_argument("--self-check", type=int, default=3,
+                   help="抽样自检的专家数(0 关闭)")
+    args = p.parse_args()
+
+    from vptq.tools.deepseek_v4.loader import ShardedWeightLoader
+    wmap = ShardedWeightLoader(args.ckpt).weight_map
+
+    with open(args.fallback_list, encoding="utf-8") as f:
+        fb = json.load(f)
+    full = {tuple(x) for x in fb["full"]}
+    down = {tuple(x) for x in fb["down_only"]}
+
+    lo, hi = (int(x) for x in args.layer_range.split(":"))
+    if os.path.exists(args.output):
+        raise SystemExit(f"{args.output} 已存在;请换全新目录")
+    vq_dir = os.path.join(args.output, "vq2_mixed_gs32")
+    os.makedirs(os.path.join(args.output, "rest"))
+    os.makedirs(vq_dir)
+
+    index = {}
+    counts = {"w13_vq": 0, "w13_mxfp4": 0, "w2_vq": 0, "w2_mxfp4": 0}
+    n_check = 0
+    torch.manual_seed(0)
+
+    for layer in range(lo, hi):
+        tensors = {}
+        layer_rel = f"vq2_mixed_gs32/layer_{layer:02d}.safetensors"
+        for e in range(256):
+            qws = load_quant_weights(args.quant_dir, layer, e)
+            is_full = (layer, e) in full
+            is_down = (layer, e) in down
+            for proj, (mats, n_out, n_in) in PROJ.items():
+                base = f"layers.{layer}.ffn.experts.{e}.{proj}"
+                use_mx = is_full or (is_down and proj == "w2")
+                if use_mx:
+                    W = torch.cat([
+                        _read_bf16(
+                            wmap, args.ckpt,
+                            f"layers.{layer}.ffn.experts.{e}.{m}.weight")
+                        for m in mats], dim=0)
+                    codes, scale = _mxfp4_fields(W)
+                    tensors[f"{base}.weight"] = codes
+                    tensors[f"{base}.scale"] = scale
+                    counts[f"{proj}_mxfp4"] += 1
+                    for f_ in ("weight", "scale"):
+                        index[f"{base}.{f_}"] = layer_rel
+                else:
+                    qw_list = [qws[m] for m in mats]
+                    cb, pk, ods = _vq_fields(qw_list, n_in)
+                    tensors[f"{base}.codebooks"] = cb.to(
+                        torch.float8_e4m3fn)
+                    tensors[f"{base}.packed_indices"] = pk
+                    tensors[f"{base}.out_dim_scale"] = ods
+                    tensors[f"{base}.perm"] = torch.arange(
+                        n_out, dtype=torch.int32)
+                    counts[f"{proj}_vq"] += 1
+                    for f_ in ("codebooks", "packed_indices",
+                               "out_dim_scale", "perm"):
+                        index[f"{base}.{f_}"] = layer_rel
+                    if (n_check < args.self_check
+                            and torch.rand(1).item() < 3 / 256):
+                        got = _decode_vq(cb, pk, ods, n_out, n_in)
+                        ref = _decode_ref(qw_list, n_in)
+                        err = (got - ref).abs().max().item()
+                        if err > 1e-3:
+                            raise SystemExit(
+                                f"self-check FAILED L{layer}E{e}{proj}: "
+                                f"max|Δ|={err}")
+                        logger.info(
+                            "self-check OK L%d E%d %s:max|Δ|=%.2e",
+                            layer, e, proj, err)
+                        n_check += 1
+        save_file(
+            tensors,
+            os.path.join(args.output, layer_rel),
+            metadata={"format_version": "3", "layer": str(layer),
+                      "format": "vq2_mixed_gs32_source",
+                      "quant_method": "vq2a8",
+                      "row_order": "natural_gate_then_up"})
+        logger.info("layer %d:%d tensors → %s",
+                    layer, len(tensors), layer_rel)
+
+    n_rest = _write_rest(args, wmap, index)
+    _write_sidecars(args, index, counts)
+    logger.info("完成:counts=%s,rest 分片 %d,自检 %d 项",
+                counts, n_rest, n_check)
+
+
+def _write_rest(args, wmap, index):
+    """非路由张量按源 shard 分组复制(BF16 原名原字节)→ rest/ 分片。"""
+    groups = {}
+    for name, shard in wmap.items():
+        if re.search(r"ffn\.experts\.\d+\.", name):
+            continue
+        groups.setdefault(shard, []).append(name)
+    total = len(groups)
+    for i, shard in enumerate(sorted(groups), 1):
+        tensors = load_file(os.path.join(args.ckpt, shard))
+        out = {k: tensors[k] for k in groups[shard]}
+        fixed = f"rest-model-{i:05d}-of-{total:05d}.safetensors"
+        save_file(out, os.path.join(args.output, "rest", fixed))
+        for k in out:
+            index[k] = f"rest/{fixed}"
+        del tensors, out
+    return total
+
+
+def _write_sidecars(args, index, counts):
+    out = args.output
+    with open(os.path.join(out, "quant.json"), "w") as f:
+        json.dump({"quant_method": "vq2a8",
+                   "format": "vq2_mixed_gs32_source", "format_version": 3,
+                   "row_order": "natural_gate_then_up", "counts": counts,
+                   "index": "model.safetensors.index.json"}, f, indent=1)
+    with open(os.path.join(out, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {"total_size": 0},
+                   "weight_map": index}, f)
+    with open(os.path.join(args.ckpt, "config.json"),
+              encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg["quantization_config"] = {"quant_method": "vq2a8",
+                                  "format": "vq2_mixed_gs32_source",
+                                  "format_version": 3}
+    with open(os.path.join(out, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=1)
+    for f_ in ("tokenizer.json", "tokenizer_config.json",
+               "generation_config.json"):
+        src = os.path.join(args.ckpt, f_)
+        if os.path.exists(src):
+            os.system(f"cp '{src}' '{out}/'")
+
+
+if __name__ == "__main__":
+    main()
