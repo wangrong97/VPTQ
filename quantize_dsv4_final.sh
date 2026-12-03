@@ -231,8 +231,8 @@ do_quantize() {
 #   repack_vq2a8_non_routed --quantize-fp8(非路由 W8A8,最终交付格式)
 # =============================================================================
 VLLM_DIR=/mnt/share/w00608002/work/eplb/vllm-ascend
-V3_DIR=$OUT_ROOT/quant/dsv4-final-ct32x32-vq2a8-v3
-DEPLOY_DIR=$OUT_ROOT/DeepSeek-V4-Flash-vptq-final-vq2a8
+V3_DIR=$OUT_ROOT/quant/dsv4-final-ct32x32-vq2a8-block32-v3
+DEPLOY_DIR=$OUT_ROOT/DeepSeek-V4-Flash-vptq-final-block32-vq2a8
 GATE_SCORES=$HESSIAN_DIR/gate_scores.json
 
 do_deploy() {
