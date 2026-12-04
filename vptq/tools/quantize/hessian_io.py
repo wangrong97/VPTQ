@@ -125,6 +125,11 @@ class HessianStore:
         self._cache_idx: Optional[int] = None
         self._cache: Optional[Dict[str, dict]] = None
         self._cache_rot: Optional[str] = None
+        # Cholesky 逆缓存:同一(层,组)的 H⁻¹ Cholesky 只算一次。
+        # 此前 256 个专家共享一个 Hessian 组(mlp_in)却各自重算逆——
+        # 4096² Cholesky × 256 专家 × 43 层 = 11008 次重复,是量化慢的主因。
+        # 缓存 key 含 layer_idx(每层 H 不同);换层时清上一层缓存防内存累积。
+        self._inv_cache: Dict[Tuple[int, str], torch.Tensor] = {}
         self.R: Optional[torch.Tensor] = None
         if rotation_path:
             if self.wrap:
@@ -217,14 +222,28 @@ class HessianStore:
     def cholesky_upper(
         self, layer_idx: int, group_key: str, damp: float = 0.01
     ) -> torch.Tensor:
-        """Upper Cholesky factor of the damped inverse Hessian."""
-        hessian, inv = self.get(layer_idx, group_key)
-        if inv is not None:
-            L = torch.linalg.cholesky(inv.double())
-            return L.t().float()
-        from vptq.tools.quantize.vq import cholesky_upper_of_inv
+        """Upper Cholesky factor of the damped inverse Hessian.
 
-        return cholesky_upper_of_inv(hessian, damp)
+        Memoized per (layer, group): the 256 routed experts share one
+        Hessian group (mlp_in), so without this cache each expert
+        recomputed the same 4096² inverse — 11008 identical Choleskys
+        per model. Cache is cleared on layer change (H differs per
+        layer; keeping only the current layer bounds memory)."""
+        key = (layer_idx, group_key)
+        # 换层时清上一层缓存(H 每层不同,且 Cholesky 因子占内存大)
+        stale = [k for k in self._inv_cache if k[0] != layer_idx]
+        for k in stale:
+            del self._inv_cache[k]
+        if key not in self._inv_cache:
+            hessian, inv = self.get(layer_idx, group_key)
+            if inv is not None:
+                L = torch.linalg.cholesky(inv.double())
+                self._inv_cache[key] = L.t().float()
+            else:
+                from vptq.tools.quantize.vq import cholesky_upper_of_inv
+
+                self._inv_cache[key] = cholesky_upper_of_inv(hessian, damp)
+        return self._inv_cache[key]
 
     def group_keys(self, layer_idx: int):
         return sorted(self._load(layer_idx).keys())
