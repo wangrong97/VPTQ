@@ -68,15 +68,25 @@ PROJ = {
 
 # ---------------------------------------------------------------- 加载
 def load_quant_weights(quant_dir, layer, expert):
-    """读某专家 w1/w2/w3 的 QuantizedWeight:.parts 单矩阵文件优先,
-    合并的 quant_layer_XXXX.pt 兜底(parts 是逐矩阵落盘的规范形态)。"""
+    """读某专家 w1/w2/w3 的 QuantizedWeight:专家分片 .parts 目录优先
+    (run.py 按 expert-range 分片:quant_layer_XXXX_e{lo}_{hi}.parts,
+    文件名带 .weight),合并的 quant_layer_XXXX.pt 兜底。"""
+    import glob
+    # 找到含该专家的分片目录(expert ∈ [e_lo, e_hi))
+    cand = None
+    for d in sorted(glob.glob(
+            os.path.join(quant_dir, f"quant_layer_{layer:04d}_e*_*.parts"))):
+        m = re.search(r"_e(\d+)_(\d+)\.parts$", d)
+        if m and int(m.group(1)) <= expert < int(m.group(2)):
+            cand = d
+            break
     merged_path = os.path.join(quant_dir, f"quant_layer_{layer:04d}.pt")
-    parts_dir = merged_path + ".parts"
     blob = None
-    if os.path.isdir(parts_dir):
+    if cand:
         blob = {}
         for w in ("w1", "w2", "w3"):
-            pf = os.path.join(parts_dir, f"ffn.experts.{expert}.{w}.pt")
+            # parts 落盘文件名带 .weight(run.py: short=ffn.experts.N.wX.weight)
+            pf = os.path.join(cand, f"ffn.experts.{expert}.{w}.weight.pt")
             if os.path.exists(pf):
                 blob[w] = torch.load(pf, weights_only=False, mmap=True)
     elif os.path.exists(merged_path):
