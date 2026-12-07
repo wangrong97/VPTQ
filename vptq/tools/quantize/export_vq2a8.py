@@ -12,15 +12,17 @@
 v3 契约(与 vllm_ascend/quantization/methods/w2a8/vq2a8_gs32_format.py
 及参考 checkpoint ...-vq2a8-mixed-gs32-repack 逐字段核对):
 
-  vq2_mixed_gs32/layer_NN.safetensors
+  layer_NN.safetensors(顶层平铺,1103 布局:完整层混装)
     layers.N.ffn.experts.E.w13.packed_indices  U8   [N/32, K/16, 16, 8]
     layers.N.ffn.experts.E.w13.codebooks       F8E4M3 [N/32, K/32, 16, 2]
     layers.N.ffn.experts.E.w13.out_dim_scale   U64  [N](低 32 位 = fp32 位型,
                                                  尾数低 13 位为 0,scale13zero)
     (w2 同理;回退专家字段为 weight U8 [N,K/2] + scale E8M0 [N,K/32])
-  rest/rest-model-*.safetensors    非路由权重(BF16 原名原字节)
-  model.safetensors.index.json     根索引(experts→层文件,其余→rest/)
-  quant.json / config.json(quantization_config: vq2a8 / v3)
+    layers.N.attn.* / ffn.shared_experts.* / ffn.gate.* / *_norm.weight /
+    hc_* / attn_sink / ape —— 该层非路由张量(原 dtype 原字节混装)
+  non_routed.safetensors           全局 6 张(embed/head/norm/hc_head)
+  model.safetensors.index.json     根索引(层张量→layer_NN,全局→non_routed)
+  config.json(quantization_config: vq2a8 / v3)+ experts.json(回退摘要)
 
 布局映射(本仓库 tile 方案 → v3):
   * 我们的 tile 枚举是 group-major(K-major):tile = k_tile*(N/32)+n_tile;
@@ -236,18 +238,23 @@ def main():
     lo, hi = (int(x) for x in args.layer_range.split(":"))
     if os.path.exists(args.output):
         raise SystemExit(f"{args.output} 已存在;请换全新目录")
-    vq_dir = os.path.join(args.output, "vq2_mixed_gs32")
-    os.makedirs(os.path.join(args.output, "rest"))
-    os.makedirs(vq_dir)
+    # 1103 布局:顶层平铺完整层文件(专家 + 该层非路由张量混装),
+    # 全局张量单独 non_routed.safetensors;不再拆 vq2_mixed_gs32/ 与 rest/
+    os.makedirs(args.output)
 
+    per_layer, global_rest = _plan_rest(wmap)
     index = {}
     counts = {"w13_vq": 0, "w13_mxfp4": 0, "w2_vq": 0, "w2_mxfp4": 0}
+    mx_by_layer = {}      # layer -> {"w13_mxfp4": [...], "w2_mxfp4": [...]}
     n_check = 0
     torch.manual_seed(0)
 
     for layer in range(lo, hi):
         tensors = {}
-        layer_rel = f"vq2_mixed_gs32/layer_{layer:02d}.safetensors"
+        layer_rel = f"layer_{layer:02d}.safetensors"
+        for name, _shard in per_layer.get(layer, []):
+            tensors[name] = _read_raw(wmap, args.ckpt, name)
+        mx_by_layer.setdefault(layer, {"w13_mxfp4": [], "w2_mxfp4": []})
         for e in range(256):
             qws = load_quant_weights(args.quant_dir, layer, e)
             is_full = (layer, e) in full
@@ -265,6 +272,9 @@ def main():
                     tensors[f"{base}.weight"] = codes
                     tensors[f"{base}.scale"] = scale
                     counts[f"{proj}_mxfp4"] += 1
+                    if is_full:
+                        mx_by_layer[layer]["w13_mxfp4"].append(e)
+                    mx_by_layer[layer]["w2_mxfp4"].append(e)
                     for f_ in ("weight", "scale"):
                         index[f"{base}.{f_}"] = layer_rel
                 else:
@@ -302,38 +312,67 @@ def main():
         logger.info("layer %d:%d tensors → %s",
                     layer, len(tensors), layer_rel)
 
-    n_rest = _write_rest(args, wmap, index)
-    _write_sidecars(args, index, counts)
-    logger.info("完成:counts=%s,rest 分片 %d,自检 %d 项",
+    n_rest = _write_globals(args, wmap, index, global_rest)
+    _write_sidecars(args, index, counts, mx_by_layer, full, down)
+    logger.info("完成:counts=%s,non_routed %d 张,自检 %d 项",
                 counts, n_rest, n_check)
 
 
-def _write_rest(args, wmap, index):
-    """非路由张量按源 shard 分组复制(BF16 原名原字节)→ rest/ 分片。"""
-    groups = {}
+def _plan_rest(wmap):
+    """非路由张量按层分组(1103 布局)。
+
+    layers.N.* → 并入 layer_NN.safetensors;无层前缀的全局张量
+    (embed/head/norm/hc_head 等 6 张)→ non_routed.safetensors。
+    """
+    per_layer, globals_ = {}, []
     for name, shard in wmap.items():
         if re.search(r"ffn\.experts\.\d+\.", name):
             continue
-        groups.setdefault(shard, []).append(name)
-    total = len(groups)
-    for i, shard in enumerate(sorted(groups), 1):
-        tensors = load_file(os.path.join(args.ckpt, shard))
-        out = {k: tensors[k] for k in groups[shard]}
-        fixed = f"rest-model-{i:05d}-of-{total:05d}.safetensors"
-        save_file(out, os.path.join(args.output, "rest", fixed))
-        for k in out:
-            index[k] = f"rest/{fixed}"
-        del tensors, out
-    return total
+        if name.startswith("mtp."):
+            continue   # MTP(DSpark 投机解码草稿头)不入 v3,与 1103 一致
+        m = re.match(r"layers\.(\d+)\.", name)
+        if m:
+            per_layer.setdefault(int(m.group(1)), []).append((name, shard))
+        else:
+            globals_.append((name, shard))
+    return per_layer, globals_
 
 
-def _write_sidecars(args, index, counts):
+def _read_raw(wmap, ckpt, key):
+    """按原 dtype 原字节读取(rest 张量保持 BF16/F32,不转 float)。"""
+    from safetensors import safe_open
+    with safe_open(os.path.join(ckpt, wmap[key]),
+                   framework="pt") as f:
+        return f.get_tensor(key)
+
+
+def _write_globals(args, wmap, index, global_rest):
+    """全局张量(无层前缀)→ non_routed.safetensors(与 1103 一致)。"""
+    out = {n: _read_raw(wmap, args.ckpt, n) for n, _ in global_rest}
+    save_file(out, os.path.join(args.output, "non_routed.safetensors"))
+    for n in out:
+        index[n] = "non_routed.safetensors"
+    return len(out)
+
+
+def _write_sidecars(args, index, counts, mx_by_layer, full, down):
     out = args.output
-    with open(os.path.join(out, "quant.json"), "w") as f:
-        json.dump({"quant_method": "vq2a8",
-                   "format": "vq2_mixed_gs32_source", "format_version": 3,
-                   "row_order": "natural_gate_then_up", "counts": counts,
-                   "index": "model.safetensors.index.json"}, f, indent=1)
+    # experts.json:MXFP4 回退布局摘要(与 1103 同款;loader 不读,纯记录)
+    experts = {
+        "format": "vq2_mixed_gs32_source",
+        "format_version": 3,
+        "w13_row_order": "natural_gate_then_up",
+        "note": "Expert identity is the id in the tensor name. "
+                "This list is only a summary.",
+        "n_full": len(full),
+        "n_down_only": len(down),
+        "layers": {str(layer): {
+            "w13_mxfp4": sorted(mx_by_layer[layer]["w13_mxfp4"]),
+            "w2_mxfp4": sorted(mx_by_layer[layer]["w2_mxfp4"]),
+        } for layer in sorted(mx_by_layer)},
+    }
+    with open(os.path.join(out, "experts.json"), "w") as f:
+        json.dump(experts, f, indent=1)
     with open(os.path.join(out, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {"total_size": 0},
                    "weight_map": index}, f)
