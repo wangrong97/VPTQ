@@ -28,8 +28,10 @@ v3 契约(与 vllm_ascend/quantization/methods/w2a8/vq2a8_gs32_format.py
   * 我们的 tile 枚举是 group-major(K-major):tile = k_tile*(N/32)+n_tile;
     v3 是 N-major —— permute 完成;
   * w13 = w1(gate)tiles 在前 + w3(up)tiles 在后 = natural_gate_then_up;
-  * packed_indices:indices[t] (cols, nvec) 转成行对主序,每字节两个
-    4bit 索引(低 nibble = 偶数列,LSB-first 同 pack_index 约定);
+  * packed_indices(spec 3.1 竖条约定,与 native DecodeW2Lut 逐位一致):
+    字节 [k16, ki, b] 的低 nibble 查行对 2b(行 4b..4b+1)、高 nibble 查
+    行对 2b+1(行 4b+2..4b+3),列 j = 16*k16 + ki —— 一字节覆盖同一输入
+    列上连续 4 个输出行;ki 是块内输入列、b 是行方向字节偏移;
   * out_dim_scale = QuantizedWeight.row_scale(fp32 位型放 int64 低 32 位);
   * 回退专家(absorbed 路线):W 已在吸收基,直接 MXFP4 ceil_x(7.25)编码;
     rest/fallback 全部取自 --ckpt 吸收版 ckpt(attention 等已折叠旋转)。
@@ -107,10 +109,16 @@ def _read_bf16(wmap, ckpt, key):
 
 # ---------------------------------------------------------------- vq2 字段
 def _nibble_pack(idx_tp):
-    """idx_tp (16 行对, 32 列) uint16 4bit → (16, 16) 字节。
-    低 nibble = 偶数列(LSB-first,与 pack_index 一致)。"""
-    x = idx_tp.to(torch.int32)
-    return (x[:, 0::2] | (x[:, 1::2] << 4)).to(torch.uint8)
+    """idx_tp (32 列, 16 行对) uint16 4bit → (2, 16, 8) 字节。
+
+    spec 3.1 竖条约定(native DecodeW2Lut 同款):字节 [half, ki, b] 的
+    低 nibble = 行对 2b、高 nibble = 行对 2b+1;列 j = 16*half + ki,
+    即一字节覆盖同一输入列上连续 4 个输出行。"""
+    x = idx_tp.to(torch.int32)                  # (cols=32, nvec=16)
+    lo = x[:, 0::2]                             # 行对 0,2,…,14
+    hi = x[:, 1::2]                             # 行对 1,3,…,15
+    byte = (lo | (hi << 4)).to(torch.uint8)     # (32 列, 8 字节)
+    return byte.reshape(2, 16, 8)               # 列 0..15 → half 0
 
 
 def _vq_fields(qw_list, n_in):
@@ -128,24 +136,22 @@ def _vq_fields(qw_list, n_in):
         cb = qw.centroids.view(k_tiles, n_tiles, k, v)   # K-major 网格
         cb_grids.append(cb)
         per = torch.stack([
-            _nibble_pack(qw.indices[t].t()) for t in range(T)
-        ])                                                # (T,16,16) 字节
-        pk_grids.append(per.view(k_tiles, n_tiles, 16, 16))
+            _nibble_pack(qw.indices[t]) for t in range(T)
+        ])                                                # (T,2,16,8) 字节
+        pk_grids.append(per.view(k_tiles, n_tiles, 2, 16, 8))
         s = qw.row_scale
         if s is None or not bool((s > 0).all()):
             raise SystemExit("row_scale 缺失或非正(需要 --row-fp8)")
         scales.append(s.float())
     codebooks = torch.cat(cb_grids, dim=1).permute(
         1, 0, 2, 3).contiguous()            # (N/32, K/32, 16, 2)
-    # (N/32, K/32, 16行对, 16字节) → 每 tile 的 32 列拆成两个 K/16 组:
-    # 字节 [8g, 8g+8) 覆盖列 [16g, 16g+16)
+    # spec 3.1:每 k32 tile 的 32 列拆成两个 k16 存储块(half 0/1),
+    # 块内 [ki, b]:ki 块内输入列,b 行方向字节偏移
     packed = torch.cat(pk_grids, dim=1).permute(
-        1, 0, 2, 3)                         # (N/32, K/32, 16, 16)
+        1, 0, 2, 3, 4)                      # (N/32, k_tiles, 2, 16, 8)
     n_t = packed.shape[0]
-    packed = (packed.view(n_t, k_tiles, 16, 2, 8)
-              .permute(0, 1, 3, 2, 4)
-              .reshape(n_t, k_tiles * 2, 16, 8)
-              .contiguous())                # (N/32, K/16, 16, 8)
+    packed = packed.reshape(n_t, k_tiles * 2, 16, 8).contiguous()
+    # (N/32, K/16, 16, 8)
     scale = torch.cat(scales)
     ods = _scale_to_u64(scale)
     return codebooks, packed, ods
@@ -179,20 +185,27 @@ def _mxfp4_fields(W):
 
 # ---------------------------------------------------------------- 自检解码
 def _decode_vq(cb, pk, ods, n_out, n_in):
-    """自检解码:v3 字段 → 稠密(乘回 row_scale)。"""
-    b = pk.long()
-    # 每字节两索引:低 nibble = 偶数列 → 组内 16 列
-    idx_g = torch.stack([b & 0xF, b >> 4], dim=-1).reshape(
-        *pk.shape[:-1], 16)                  # (N/32, K/16, 16, 16)
+    """自检解码(spec 3.1 竖条):v3 字段 → 稠密(乘回 row_scale)。
+
+    字节 (k16, ki, b):低 nibble 查行对 2b(行 4b..4b+1),高 nibble 查
+    行对 2b+1(行 4b+2..4b+3),列 j = 16*k16 + ki;与 native
+    DecodeW2Lut 的布局逐位一致。"""
     out = torch.empty(n_out, n_in, dtype=torch.float32)
+    b = pk.long()
+    lo = b & 0xF
+    hi = b >> 4
     for n in range(pk.shape[0]):
-        for k_t in range(n_in // TILE):
-            ii = torch.cat([idx_g[n, 2 * k_t], idx_g[n, 2 * k_t + 1]],
-                           dim=1)                        # (16, 32)
-            vals = cb[n, k_t].float()[ii]                # (16,32,2)
+        for k16 in range(pk.shape[1]):
+            lut = cb[n, k16 // 2].float()     # (16 码字, 2)
+            v_lo = lut[lo[n, k16]]            # (ki, b, 2)
+            v_hi = lut[hi[n, k16]]
+            tile = torch.empty(TILE, 16)
+            tile[0::4] = v_lo[:, :, 0].t()   # (b, ki)
+            tile[1::4] = v_lo[:, :, 1].t()
+            tile[2::4] = v_hi[:, :, 0].t()
+            tile[3::4] = v_hi[:, :, 1].t()
             out[n * TILE:(n + 1) * TILE,
-                k_t * TILE:(k_t + 1) * TILE] = \
-                vals.permute(0, 2, 1).reshape(TILE, TILE)
+                16 * k16:16 * k16 + 16] = tile
     return out * _u64_to_scale(ods)[:, None]
 
 
