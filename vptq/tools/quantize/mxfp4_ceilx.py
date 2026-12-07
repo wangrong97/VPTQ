@@ -114,4 +114,8 @@ def mxfp4_ceilx_encode(
     lo = codes[:, 0::2]
     hi = codes[:, 1::2]
     packed = (lo | (hi << 4)).contiguous()        # (n, d_padded//2)
-    return packed[:, :d // 2], scale_byte.view(n, -1)[:, : (d + 31) // 32]
+    # scale:E8M0 位型(b+127),dtype 标记 float8_e8m0fnu(repack 要求
+    # F8_E8M0,1103 参考导出同款)
+    scale_f8m0 = scale_byte.view(torch.float8_e8m0fnu)
+    return (packed[:, :d // 2],
+            scale_f8m0.view(n, -1)[:, : (d + 31) // 32])

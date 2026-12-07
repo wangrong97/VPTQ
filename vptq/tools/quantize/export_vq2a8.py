@@ -15,8 +15,8 @@ v3 契约(与 vllm_ascend/quantization/methods/w2a8/vq2a8_gs32_format.py
   vq2_mixed_gs32/layer_NN.safetensors
     layers.N.ffn.experts.E.w13.packed_indices  U8   [N/32, K/16, 16, 8]
     layers.N.ffn.experts.E.w13.codebooks       F8E4M3 [N/32, K/32, 16, 2]
-    layers.N.ffn.experts.E.w13.out_dim_scale   U64  [N](低 32 位 = fp32 位型)
-    layers.N.ffn.experts.E.w13.perm            I32  [N](identity)
+    layers.N.ffn.experts.E.w13.out_dim_scale   U64  [N](低 32 位 = fp32 位型,
+                                                 尾数低 13 位为 0,scale13zero)
     (w2 同理;回退专家字段为 weight U8 [N,K/2] + scale E8M0 [N,K/32])
   rest/rest-model-*.safetensors    非路由权重(BF16 原名原字节)
   model.safetensors.index.json     根索引(experts→层文件,其余→rest/)
@@ -150,10 +150,16 @@ def _vq_fields(qw_list, n_in):
 
 
 def _scale_to_u64(scale):
-    """fp32 scale → int64(低 32 位 = fp32 位型,高位 0)。"""
+    """fp32 scale → uint64(低 32 位 = fp32 位型,高位 0)。
+
+    契约(repack U64 + vq2a8_gs32 ABI scale13zero):FP32 尾数低 13 位
+    必须为 0 —— truncate 不进位(官方 20261113 导出同款,
+    `uint64 & 0xFFFFFFFFFFFFE000`,最大相对偏差 ~0.08%)。
+    先 & 0xFFFFFFFF 去掉 int32 符号扩展,再清低 13 位。
+    """
     ods = (scale.view(torch.int32).to(torch.int64)
-           & 0xFFFFFFFF)
-    if bool((ods >> 32).any()) or bool((ods < 0).any()):
+           & 0xFFFFFFFF & ~0x1FFF).to(torch.uint64)
+    if bool((ods.view(torch.int64) >> 32).any()):
         raise SystemExit("scale 位型越界")
     return ods
 
@@ -268,11 +274,10 @@ def main():
                         torch.float8_e4m3fn)
                     tensors[f"{base}.packed_indices"] = pk
                     tensors[f"{base}.out_dim_scale"] = ods
-                    tensors[f"{base}.perm"] = torch.arange(
-                        n_out, dtype=torch.int32)
+                    # 不写 perm(量化无列置换;repack 拒绝 perm 字段)
                     counts[f"{proj}_vq"] += 1
                     for f_ in ("codebooks", "packed_indices",
-                               "out_dim_scale", "perm"):
+                               "out_dim_scale"):
                         index[f"{base}.{f_}"] = layer_rel
                     if (n_check < args.self_check
                             and torch.rand(1).item() < 3 / 256):
