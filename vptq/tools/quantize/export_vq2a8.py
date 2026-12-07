@@ -338,12 +338,22 @@ def _plan_rest(wmap):
     return per_layer, globals_
 
 
+_SHARD_HANDLES = {}
+
+
 def _read_raw(wmap, ckpt, key):
-    """按原 dtype 原字节读取(rest 张量保持 BF16/F32,不转 float)。"""
+    """按原 dtype 原字节读取(rest 张量保持 BF16/F32,不转 float)。
+
+    shard 句柄缓存(≤48 个 mmap,常驻):避免同层张量反复 safe_open
+    同一分片 —— NFS 上重复打开大文件是混装导出的主要瓶颈。
+    """
     from safetensors import safe_open
-    with safe_open(os.path.join(ckpt, wmap[key]),
-                   framework="pt") as f:
-        return f.get_tensor(key)
+    path = os.path.join(ckpt, wmap[key])
+    handle = _SHARD_HANDLES.get(path)
+    if handle is None:
+        handle = safe_open(path, framework="pt")
+        _SHARD_HANDLES[path] = handle
+    return handle.get_tensor(key)
 
 
 def _write_globals(args, wmap, index, global_rest):
