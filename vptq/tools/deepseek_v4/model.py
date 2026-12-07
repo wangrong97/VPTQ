@@ -633,6 +633,12 @@ class MoE(nn.Module):
         self.n_activated_experts = args.n_activated_experts
         self.experts_start_idx = rank * self.n_local_experts
         self.experts_end_idx = self.experts_start_idx + self.n_local_experts
+        if world_size == 1:
+            # 单卡测量/编辑场景:路由要真实命中全部专家,
+            # 不能按 TP 分片只留第 0 个(否则 MoE.forward 只过 expert 0,
+            # hook 采集/编辑目标全空;12-07 实锤)。
+            self.experts_start_idx = 0
+            self.experts_end_idx = self.n_routed_experts
         self.gate = Gate(layer_id, args)
         expert_dtype = torch.float4_e2m1fn_x2 if args.expert_dtype == "fp4" else None
         self.experts = nn.ModuleList([Expert(args.dim, args.moe_inter_dim, dtype=expert_dtype, swiglu_limit=args.swiglu_limit) if self.experts_start_idx <= i < self.experts_end_idx else None
