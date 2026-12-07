@@ -389,6 +389,12 @@ def _write_sidecars(args, index, counts, mx_by_layer, full, down):
     with open(os.path.join(args.ckpt, "config.json"),
               encoding="utf-8") as f:
         cfg = json.load(f)
+    # 剔除 MTP 段的 compress_ratios(源 ckpt 含 3 个 DSpark MTP 模块,
+    # ratios 长度 46 > num_hidden_layers 43;repack 只支持主模型 43 段)
+    ratios = cfg.get("compress_ratios")
+    n_layers = cfg.get("num_hidden_layers")
+    if ratios and n_layers and len(ratios) > n_layers:
+        cfg["compress_ratios"] = ratios[:n_layers]
     cfg["quantization_config"] = {"quant_method": "vq2a8",
                                   "format": "vq2_mixed_gs32_source",
                                   "format_version": 3}
