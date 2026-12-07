@@ -254,6 +254,7 @@ def main():
         layer_rel = f"layer_{layer:02d}.safetensors"
         for name, _shard in per_layer.get(layer, []):
             tensors[name] = _read_raw(wmap, args.ckpt, name)
+            index[name] = layer_rel      # 混装张量同步进根索引
         mx_by_layer.setdefault(layer, {"w13_mxfp4": [], "w2_mxfp4": []})
         for e in range(256):
             qws = load_quant_weights(args.quant_dir, layer, e)
