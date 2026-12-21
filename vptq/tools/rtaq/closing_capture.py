@@ -7,10 +7,17 @@
 For each AIME output sequence that contains the reasoning terminator
 (default </think>, token 128822), find the closing position t (the
 position whose next token is the terminator, paper Eq. 6), run a
-teacher-forced prefill over the DEPLOY quantized weights (layer-streamed
+teacher-forced prefill over the capture weights (layer-streamed
 dequant, same memory model as overthinking/quant_measure.py), and record
 the router top-k indices at position t for every MoE layer
 (paper Eq. 7's I[e in T_{i,t}]).
+
+Capture domain (--weights-format):
+  deploy = DEPLOY quantized weights (1103 layout, DeployDequant);
+  native = official DeepSeek-V4-Flash-0731 release (int8 x E8M0
+           microscaling, NativeDequant) — paper-faithful: identify
+           termination experts on the ORIGINAL model, protect the
+           quantized one (2026-12-21 user directive).
 
 Input: evalscope predictions JSONL (model_output.choices[0].message
 .content = [{type: reasoning, reasoning: ...}, {type: text, text: ...}]
@@ -163,7 +170,12 @@ def main():
     ap.add_argument("--predictions", nargs="+", required=True,
                     help="evalscope predictions JSONL(支持 glob/多个)")
     ap.add_argument("--deploy", required=True,
-                    help="DEPLOY 量化权重目录(1103 布局)")
+                    help="采集权重目录(1103 布局或原生 HF 格式,"
+                         "由 --weights-format 决定)")
+    ap.add_argument("--weights-format", default="deploy",
+                    choices=["deploy", "native"],
+                    help="deploy=DEPLOY 量化权重;native=官方原生 "
+                         "int8xE8M0 权重(2026-12-21 用户指示:采集用原生)")
     ap.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR,
                     help="vendored 结构 config 目录(inference/config.json)")
     ap.add_argument("--work", required=True, help="输出目录")
@@ -185,8 +197,8 @@ def main():
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
     from vptq.tools.deepseek_v4.loader import streamed_forward
+    # 空模型/填充/释放助手与权重域无关,定义在 deploy_dequant 里
     from vptq.tools.rtaq.deploy_dequant import (
-        DeployDequant,
         build_empty_model,
         fill_layer,
         release_layer,
@@ -197,6 +209,11 @@ def main():
     state_dir = os.path.join(args.work, "state")
     os.makedirs(hits_dir, exist_ok=True)
     os.makedirs(state_dir, exist_ok=True)
+
+    if args.weights_format == "native":
+        from vptq.tools.rtaq.native_dequant import NativeDequant as Provider
+    else:
+        from vptq.tools.rtaq.deploy_dequant import DeployDequant as Provider
 
     try:
         tok = AutoTokenizer.from_pretrained(args.config_dir)
@@ -226,7 +243,7 @@ def main():
     model = build_empty_model(
         args.config_dir, args.max_seq_len, args.layer_limit
     )
-    dq = DeployDequant(args.deploy)
+    dq = Provider(args.deploy)
     model.embed.weight.data = dq.global_tensor("embed.weight").to(
         model.embed.weight.dtype
     )

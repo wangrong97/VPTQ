@@ -49,6 +49,13 @@ def model_args_from_config(
     for pipeline smoke tests without loading all 543GB."""
     with open(config_path) as f:
         cfg = json.load(f)
+    # 官方原生 config 含 vendored ModelArgs 没有的字段(如
+    # dspark_block_size),过滤未知键,避免 TypeError(2026-12-21,
+    # RTAQ 原生权重采集暴露)
+    import dataclasses
+
+    known = {f.name for f in dataclasses.fields(ModelArgs)}
+    cfg = {k: v for k, v in cfg.items() if k in known}
     cfg.update(
         dtype="bf16",
         scale_fmt=None,
