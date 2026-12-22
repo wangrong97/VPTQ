@@ -425,8 +425,17 @@ class Indexer(torch.nn.Module):
         self.compressor(x, start_pos)
         weights = self.weights_proj(x) * (self.softmax_scale * self.n_heads ** -0.5)
         # We performed QAT here, kv could also use fp8 format, though current implementation uses bf16
-        index_score = torch.einsum("bshd,btd->bsht", q, self.kv_cache[:bsz, :end_pos // ratio])
-        index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)
+        # 沿 s 分块打分(2026-12-22):原实现一次性产出 (b,s,h,t) fp32,
+        # 27k tokens ≈ 116GB 直接 OOM;分块后峰值 (1024,h,t) ≈ 1GB,
+        # relu/weights/sum 均为按行操作,数学与原版逐位一致。
+        kv = self.kv_cache[:bsz, :end_pos // ratio]
+        score_chunks = []
+        for s0 in range(0, seqlen, 1024):
+            s1 = min(s0 + 1024, seqlen)
+            sc = torch.einsum("bshd,btd->bsht", q[:, s0:s1], kv)
+            sc = (sc.relu_() * weights[:, s0:s1].unsqueeze(-1)).sum(dim=2)
+            score_chunks.append(sc)
+        index_score = torch.cat(score_chunks, dim=1)
         if world_size > 1:
             dist.all_reduce(index_score)
         if start_pos == 0:

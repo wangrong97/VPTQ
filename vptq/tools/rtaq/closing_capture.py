@@ -331,26 +331,31 @@ def main():
                 logger.warning("组断点不可读(%s),从头开始", err)
         if hidden is None:
             hidden = {}
-            for k in keys:
-                model.embed.to(dev)
-                h = model.embed(ids_by[k].to(dev))
-                h = h.unsqueeze(2).repeat(1, 1, model.hc_mult, 1)
-                model.embed.to(torch.device("cpu"))
-                hidden[k] = h.cpu()
+            # inference_mode 与旧 streamed_forward(loader.py:297)一致:
+            # 否则 autograd 图持有每层中间激活,单序列 ~25GB/层 → NPU OOM
+            # (2026-12-22 A'' 上线事故)
+            with torch.inference_mode():
+                for k in keys:
+                    model.embed.to(dev)
+                    h = model.embed(ids_by[k].to(dev))
+                    h = h.unsqueeze(2).repeat(1, 1, model.hc_mult, 1)
+                    model.embed.to(torch.device("cpu"))
+                    hidden[k] = h.cpu()
             logger.info("embedding 完成:%d 序列", len(keys))
 
         cpu = torch.device("cpu")
-        for li in range(start_layer, n_layers):
-            fill_layer(model, li, dq.layer_tensors(li))
-            layer = model.layers[li].to(dev)
-            t0 = time.time()
-            for k in keys:
-                col.current = k
-                hidden[k] = layer(
-                    hidden[k].to(dev), 0, ids_by[k].to(dev)
-                ).cpu()
-            layer.to(cpu)
-            release_layer(model, li)
+        with torch.inference_mode():
+            for li in range(start_layer, n_layers):
+                fill_layer(model, li, dq.layer_tensors(li))
+                layer = model.layers[li].to(dev)
+                t0 = time.time()
+                for k in keys:
+                    col.current = k
+                    hidden[k] = layer(
+                        hidden[k].to(dev), 0, ids_by[k].to(dev)
+                    ).cpu()
+                layer.to(cpu)
+                release_layer(model, li)
             atomic_save({"hits_data": col.snapshot()}, snap_path)
             atomic_save(
                 {
