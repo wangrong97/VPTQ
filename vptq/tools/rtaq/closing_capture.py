@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 import torch
 
@@ -129,13 +130,19 @@ def build_ids(tok, prompt, reasoning, answer, close_id):
     return ids, closing_pos
 
 
-class ClosingCollector:
-    """Forward hooks on every MoE gate; keeps indices at one position."""
+class GroupCollector:
+    """Layer-major (A'') collector: one hook set, per-sequence slots.
 
-    def __init__(self, model, pos):
-        self.pos = pos
-        self.hits = {}
-        self.weights = {}
+    The group loop forwards sequences one at a time inside each layer
+    visit; `current` selects which sequence's closing position the
+    hook extracts. Snapshot/restore mirrors the per-sequence collector.
+    """
+
+    def __init__(self, model, slots):
+        # slots: {key: closing_pos}
+        self.data = {k: {"hits": {}, "weights": {}} for k in slots}
+        self.pos = dict(slots)
+        self.current = None
         self.handles = []
         for li, layer in enumerate(model.layers):
             gate = getattr(layer.ffn, "gate", None)
@@ -146,12 +153,23 @@ class ClosingCollector:
     def _make(self, li):
         def hook(_mod, _inp, out):
             _w, idx = out
-            self.hits[li] = idx[self.pos].detach().to("cpu").tolist()
-            self.weights[li] = _w[self.pos].detach().to(
-                "cpu", torch.float32
-            ).tolist()
+            d = self.data[self.current]
+            pos = self.pos[self.current]
+            d["hits"][li] = idx[pos].detach().to("cpu").tolist()
+            d["weights"][li] = (
+                _w[pos].detach().to("cpu", torch.float32).tolist()
+            )
 
         return hook
+
+    def snapshot(self):
+        return self.data
+
+    def restore(self, data):
+        for k, v in data.items():
+            if k in self.data:
+                self.data[k]["hits"].update(v.get("hits", {}))
+                self.data[k]["weights"].update(v.get("weights", {}))
 
     def close(self):
         for h in self.handles:
@@ -196,7 +214,6 @@ def main():
 
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-    from vptq.tools.deepseek_v4.loader import streamed_forward
     # 空模型/填充/释放助手与权重域无关,定义在 deploy_dequant 里
     from vptq.tools.rtaq.deploy_dequant import (
         build_empty_model,
@@ -249,13 +266,16 @@ def main():
     )
     dev = torch.device(args.device)
 
-    # 序列内断点(2026-12-21 优化 D):streamed_forward 的 act_ckpt_path
-    # 逐层落 hidden,killer 杀后从下一层续跑;采集器的 hits/weights
-    # 快照随 on_layer_done 同步落盘,重启时先回填——只损失当前层。
+    # 序列内断点(优化 D)+ 逐层组处理(优化 A'',2026-12-22):
+    # 同一分片的序列共享每层的权重填充/搬运(各自原长前向,不 padding),
+    # 权重开销从"每条序列一遍"摊薄为"每组一遍";组级 act ckpt(hidden
+    # 字典 + next_layer)+ hits 快照,killer 杀后从下一层续跑。
     acts_dir = os.path.join(args.work, "acts")
     os.makedirs(acts_dir, exist_ok=True)
 
     n_layers = len(model.layers)
+    # 组内待采序列:逐序列 done 跳过 / 未收尾剔除 / 超长截断
+    pending = []
     for i, (seq_id, prompt, reasoning, answer) in todo:
         done_path = os.path.join(state_dir, f"seq_{i:04d}.done")
         if os.path.exists(done_path):
@@ -275,58 +295,101 @@ def main():
                 "之后 8 token", i, seq_id, len(ids),
             )
             ids = ids[: pos + 9]
-        act_path = os.path.join(acts_dir, f"seq_{i:04d}.act.pt")
-        snap_path = os.path.join(acts_dir, f"seq_{i:04d}.hits.pt")
-        col = ClosingCollector(model, pos)
-        if os.path.exists(snap_path):
-            snap = torch.load(snap_path, weights_only=False)
-            col.hits.update(snap.get("hits", {}))
-            col.weights.update(snap.get("weights", {}))
-            logger.info(
-                "seq %d (%s): 回填 hits 快照(%d 层)",
-                i, seq_id, len(col.hits),
-            )
+        pending.append((i, seq_id, ids, pos))
 
-        def _on_done(li, _col=col, _p=snap_path):
+    if pending:
+        keys = [i for i, _, _, _ in pending]
+        ids_by = {
+            i: torch.tensor([ids], dtype=torch.long)
+            for i, _, ids, _ in pending
+        }
+        pos_by = {i: pos for i, _, _, pos in pending}
+        lens = {k: ids_by[k].shape[1] for k in keys}
+
+        col = GroupCollector(model, pos_by)
+        act_path = os.path.join(acts_dir, f"shard_{k_shard:02d}.act.pt")
+        snap_path = os.path.join(acts_dir, f"shard_{k_shard:02d}.hits.pt")
+
+        start_layer = 0
+        hidden = None
+        if os.path.exists(act_path):
+            try:
+                ck = torch.load(act_path, weights_only=False)
+                if ck.get("keys") == keys and ck.get("lens") == lens:
+                    hidden = ck["hidden"]
+                    start_layer = ck["next_layer"]
+                    if os.path.exists(snap_path):
+                        snap = torch.load(snap_path, weights_only=False)
+                        col.restore(snap["hits_data"])
+                    logger.info(
+                        "组断点恢复:从 layer %d 续跑(%d 序列)",
+                        start_layer, len(keys),
+                    )
+                else:
+                    logger.warning("组断点序列集/长度不匹配,从头开始")
+            except Exception as err:
+                logger.warning("组断点不可读(%s),从头开始", err)
+        if hidden is None:
+            hidden = {}
+            for k in keys:
+                model.embed.to(dev)
+                h = model.embed(ids_by[k].to(dev))
+                h = h.unsqueeze(2).repeat(1, 1, model.hc_mult, 1)
+                model.embed.to(torch.device("cpu"))
+                hidden[k] = h.cpu()
+            logger.info("embedding 完成:%d 序列", len(keys))
+
+        cpu = torch.device("cpu")
+        for li in range(start_layer, n_layers):
+            fill_layer(model, li, dq.layer_tensors(li))
+            layer = model.layers[li].to(dev)
+            t0 = time.time()
+            for k in keys:
+                col.current = k
+                hidden[k] = layer(
+                    hidden[k].to(dev), 0, ids_by[k].to(dev)
+                ).cpu()
+            layer.to(cpu)
             release_layer(model, li)
+            atomic_save({"hits_data": col.snapshot()}, snap_path)
             atomic_save(
-                {"hits": _col.hits, "weights": _col.weights}, _p
+                {
+                    "hidden": hidden,
+                    "next_layer": li + 1,
+                    "keys": keys,
+                    "lens": lens,
+                },
+                act_path,
+            )
+            logger.info(
+                "layer %d/%d 完成(%d 序列, %.0fs)",
+                li + 1, n_layers, len(keys), time.time() - t0,
             )
 
-        streamed_forward(
-            model,
-            torch.tensor([ids], dtype=torch.long),
-            dev,
-            residency="stream",
-            batch_size=1,
-            on_layer_start=lambda li: fill_layer(
-                model, li, dq.layer_tensors(li)
-            ),
-            on_layer_done=_on_done,
-            act_ckpt_path=act_path,
-        )
         col.close()
-        atomic_save(
-            {
-                "seq_id": seq_id,
-                "terminated": True,
-                "n_tokens": len(ids),
-                "closing_pos": pos,
-                "hits": col.hits,
-                "weights": col.weights,
-            },
-            os.path.join(hits_dir, f"seq_{i:04d}.pt"),
-        )
-        open(done_path, "w").write("ok\n")
-        # 序列完成后清理序列内断点文件(hits 终稿已落 hits/)
+        for i, seq_id, ids, pos in pending:
+            atomic_save(
+                {
+                    "seq_id": seq_id,
+                    "terminated": True,
+                    "n_tokens": len(ids),
+                    "closing_pos": pos,
+                    "hits": col.data[i]["hits"],
+                    "weights": col.data[i]["weights"],
+                },
+                os.path.join(hits_dir, f"seq_{i:04d}.pt"),
+            )
+            open(
+                os.path.join(state_dir, f"seq_{i:04d}.done"), "w"
+            ).write("ok\n")
+            logger.info(
+                "seq %d (%s): n=%d, closing@%d, 层覆盖 %d/%d",
+                i, seq_id, len(ids), pos,
+                len(col.data[i]["hits"]), n_layers,
+            )
         for p_ in (act_path, snap_path):
             if os.path.exists(p_):
                 os.remove(p_)
-        logger.info(
-            "seq %d/%d (%s): n=%d, closing@%d, 层覆盖 %d/%d",
-            i, len(records), seq_id, len(ids), pos,
-            len(col.hits), n_layers,
-        )
     logger.info("shard %d/%d 完成", k_shard, n_shard)
 
 
