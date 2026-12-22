@@ -249,6 +249,12 @@ def main():
     )
     dev = torch.device(args.device)
 
+    # 序列内断点(2026-12-21 优化 D):streamed_forward 的 act_ckpt_path
+    # 逐层落 hidden,killer 杀后从下一层续跑;采集器的 hits/weights
+    # 快照随 on_layer_done 同步落盘,重启时先回填——只损失当前层。
+    acts_dir = os.path.join(args.work, "acts")
+    os.makedirs(acts_dir, exist_ok=True)
+
     n_layers = len(model.layers)
     for i, (seq_id, prompt, reasoning, answer) in todo:
         done_path = os.path.join(state_dir, f"seq_{i:04d}.done")
@@ -269,7 +275,24 @@ def main():
                 "之后 8 token", i, seq_id, len(ids),
             )
             ids = ids[: pos + 9]
+        act_path = os.path.join(acts_dir, f"seq_{i:04d}.act.pt")
+        snap_path = os.path.join(acts_dir, f"seq_{i:04d}.hits.pt")
         col = ClosingCollector(model, pos)
+        if os.path.exists(snap_path):
+            snap = torch.load(snap_path, weights_only=False)
+            col.hits.update(snap.get("hits", {}))
+            col.weights.update(snap.get("weights", {}))
+            logger.info(
+                "seq %d (%s): 回填 hits 快照(%d 层)",
+                i, seq_id, len(col.hits),
+            )
+
+        def _on_done(li, _col=col, _p=snap_path):
+            release_layer(model, li)
+            atomic_save(
+                {"hits": _col.hits, "weights": _col.weights}, _p
+            )
+
         streamed_forward(
             model,
             torch.tensor([ids], dtype=torch.long),
@@ -279,7 +302,8 @@ def main():
             on_layer_start=lambda li: fill_layer(
                 model, li, dq.layer_tensors(li)
             ),
-            on_layer_done=lambda li: release_layer(model, li),
+            on_layer_done=_on_done,
+            act_ckpt_path=act_path,
         )
         col.close()
         atomic_save(
@@ -294,6 +318,10 @@ def main():
             os.path.join(hits_dir, f"seq_{i:04d}.pt"),
         )
         open(done_path, "w").write("ok\n")
+        # 序列完成后清理序列内断点文件(hits 终稿已落 hits/)
+        for p_ in (act_path, snap_path):
+            if os.path.exists(p_):
+                os.remove(p_)
         logger.info(
             "seq %d/%d (%s): n=%d, closing@%d, 层覆盖 %d/%d",
             i, len(records), seq_id, len(ids), pos,

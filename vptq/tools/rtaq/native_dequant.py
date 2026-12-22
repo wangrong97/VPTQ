@@ -79,12 +79,19 @@ class NativeDequant:
 
     def layer_tensors(self, li):
         prefix = f"layers.{li}."
-        out = {}
-        for k in sorted(self._map):
-            if not k.startswith(prefix):
-                continue
-            tail = k[len(prefix):]
-            if tail.endswith(".scale"):
-                continue  # 被对应 weight 消费
-            out[tail] = self._regen(k)
-        return out
+        keys = [
+            k
+            for k in sorted(self._map)
+            if k.startswith(prefix)
+            and not k[len(prefix):].endswith(".scale")
+        ]
+        # 每层 ~789 个张量,单线程顺序读是 S1 主瓶颈之一;
+        # safe_open 只读句柄线程安全(对照 DeployDequant 同款池化),
+        # 16 线程读盘+解码(2026-12-21 优化 B)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = pool.map(
+                lambda k: (k[len(prefix):], self._regen(k)), keys
+            )
+        return dict(results)
