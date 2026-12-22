@@ -138,6 +138,10 @@ def main():
             os.link(src_path, dst_path)
             continue
         tensors = load_file(src_path)
+        from safetensors import safe_open
+
+        with safe_open(src_path, framework="pt") as _f:
+            src_metadata = _f.metadata()
         for e in sorted({e for l, e in full | down if l == li}):
             for proj in (("w13", "w2") if (li, e) in full else ("w2",)):
                 base = f"layers.{li}.ffn.experts.{e}.{proj}"
@@ -163,12 +167,15 @@ def main():
                 tensors[f"{base}.weight"] = codes
                 tensors[f"{base}.scale"] = scale
                 report["edited"].append([li, e, proj])
-        save_file(tensors, dst_path)
+        save_file(tensors, dst_path, metadata=src_metadata)
         logger.info("layer %d 完成(%d tensors)", li, len(tensors))
 
-    # ---- 其余文件硬链接 ----
+    # ---- 其余文件硬链接(index.json 单独同步,不硬链接) ----
     for name in os.listdir(args.deploy):
-        if name.startswith("layer_") or name == "experts.json":
+        if name.startswith("layer_") or name in (
+            "experts.json",
+            "model.safetensors.index.json",
+        ):
             continue
         s = os.path.join(args.deploy, name)
         if os.path.isfile(s):
@@ -198,6 +205,40 @@ def main():
     with open(os.path.join(args.output, "experts.json"), "w",
               encoding="utf-8") as f:
         json.dump(experts, f, indent=1)
+
+    # ---- model.safetensors.index.json 同步 ----
+    # 编辑过的投影:weight_map 删 VQ2 三字段、增 MXFP4 两字段。
+    # 缺失此步导致 vllm Source-v3 index/header inventory mismatch
+    # (2026-12-23 S6 起服失败根因)。
+    with open(os.path.join(args.deploy, "model.safetensors.index.json"),
+              encoding="utf-8") as f:
+        index = json.load(f)
+    wm = index["weight_map"]
+    for li, e, proj in report["edited"]:
+        base = f"layers.{li}.ffn.experts.{e}.{proj}"
+        shard = f"layer_{li:02d}.safetensors"
+        for f_ in VQ2_FIELDS:
+            wm.pop(f"{base}.{f_}", None)
+        wm[f"{base}.weight"] = shard
+        wm[f"{base}.scale"] = shard
+    # 自检:涉及层的 index 声明 == 实际 header(加载器硬约束)
+    from safetensors import safe_open
+
+    for li in layers_todo:
+        shard = f"layer_{li:02d}.safetensors"
+        with safe_open(os.path.join(args.output, shard),
+                       framework="pt") as _f:
+            keys = set(_f.keys())
+        expected = {n for n, s in wm.items() if s == shard}
+        if keys != expected:
+            raise SystemExit(
+                f"index/header 自检失败:{shard} "
+                f"(缺 {sorted(expected - keys)[:3]},多 {sorted(keys - expected)[:3]})"
+            )
+    with open(os.path.join(args.output, "model.safetensors.index.json"),
+              "w", encoding="utf-8") as f:
+        json.dump(index, f, indent=2)
+    logger.info("index.json 已同步并通过涉及层自检")
 
     with open(os.path.join(args.output, "surgical_fallback_report.json"),
               "w", encoding="utf-8") as f:
