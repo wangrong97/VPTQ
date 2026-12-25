@@ -48,8 +48,17 @@ TOPK = 6
 
 
 def aggregate(work):
-    """hits shards -> (rho[L,E], n_closed, n_total, per-layer counts)."""
+    """hits shards -> (rho[L,E], wmean[L,E], n_closed, n_total).
+
+    rho   = 二值命中率(论文 Eq. 7):每条已收尾序列里专家出现在
+            闭位置 top-k 即记 1;
+    wmean = 门控权重均值(2026-12-25 新增,--score-mode weights):
+            同样本取闭位置 router softmax 权重求和再除 N_closed。
+            与 rho 同量纲([0,1]),但区分"高频低权"与"低频高权"——
+            高门控权重的专家对 logit 影响更大,保护优先级更高。
+    """
     counts = None
+    wsums = None
     n_closed = 0
     n_total = 0
     for path in sorted(glob.glob(os.path.join(work, "hits", "seq_*.pt"))):
@@ -58,16 +67,22 @@ def aggregate(work):
         if not rec.get("terminated"):
             continue
         n_closed += 1
+        weights_map = rec.get("weights") or {}
         for li, experts in rec["hits"].items():
             li = int(li)
             if counts is None:
                 n_layers = max(int(k) for k in rec["hits"]) + 1
                 counts = torch.zeros(n_layers, N_EXPERTS)
-            for e in experts:
-                counts[li, int(e)] += 1
+                wsums = torch.zeros(n_layers, N_EXPERTS)
+            ws = weights_map.get(li) or weights_map.get(str(li))
+            for k, e in enumerate(experts):
+                e = int(e)
+                counts[li, e] += 1
+                if ws is not None and k < len(ws):
+                    wsums[li, e] += float(ws[k])
     if counts is None or n_closed == 0:
         raise SystemExit("没有已收尾序列的命中记录,无法统计")
-    return counts / n_closed, n_closed, n_total
+    return counts / n_closed, wsums / n_closed, n_closed, n_total
 
 
 def main():
@@ -81,16 +96,24 @@ def main():
     ap.add_argument("--tau", type=float, default=0.8,
                     help="threshold 模式的门限(论文取 0.8)")
     ap.add_argument("--topk", type=int, default=TOPK)
+    ap.add_argument("--score-mode", default="hits",
+                    choices=["hits", "weights"],
+                    help="hits=二值命中率(论文 Eq. 7);"
+                         "weights=门控权重均值(闭位置 router softmax)")
     args = ap.parse_args()
 
-    rho, n_closed, n_total = aggregate(args.work)
-    n_layers, n_experts = rho.shape
+    rho, wmean, n_closed, n_total = aggregate(args.work)
+    score = wmean if args.score_mode == "weights" else rho
+    other = rho if args.score_mode == "weights" else wmean
+    n_layers, n_experts = score.shape
     logger.info(
-        "closed=%d/%d, units=%d (L=%d x E=%d)",
+        "closed=%d/%d, units=%d (L=%d x E=%d), score-mode=%s",
         n_closed, n_total, n_layers * n_experts, n_layers, n_experts,
+        args.score_mode,
     )
 
-    flat = rho.flatten()
+    flat = score.flatten()
+    other_flat = other.flatten()
     order = torch.argsort(flat, descending=True)
     rho_sorted = flat[order]
 
@@ -122,18 +145,22 @@ def main():
     )
 
     units = []
+    rho_flat = rho.flatten()
+    wmean_flat = wmean.flatten()
     for rank, o in enumerate(order.tolist()):
         li, e = divmod(o, n_experts)
         units.append({
             "layer": li,
             "expert": e,
-            "rho": float(flat[o]),
+            "rho": float(rho_flat[o]),
+            "weight": float(wmean_flat[o]),
             "rank": rank + 1,
             "selected": rank <= knee0,
         })
 
     out = {
         "terminator": "</think>",
+        "score_mode": args.score_mode,
         "n_seq_total": n_total,
         "n_closed": n_closed,
         "n_layers": n_layers,
@@ -162,16 +189,23 @@ def main():
     )
     ax = axes[0]
     xs = range(1, flat.numel() + 1)
-    ax.plot(xs, rho_sorted.tolist(), lw=0.9, color="#3366aa")
+    ax.plot(xs, rho_sorted.tolist(), lw=0.9, color="#3366aa",
+            label=f"score ({args.score_mode})")
+    # 双口径对照:另一口径按主口径的排名顺序灰线叠画
+    other_sorted = other_flat[order]
+    ax.plot(xs, other_sorted.tolist(), lw=0.5, color="#999999",
+            label="weights" if args.score_mode == "hits" else "hits",
+            alpha=0.7)
     ax.axvline(knee0 + 1, color="#cc3333", ls="--", lw=1,
                label=f"knee rank={knee0 + 1}")
     ax.axhline(args.topk / n_experts, color="#888888", ls=":", lw=1,
                label=f"uniform k/E={args.topk / n_experts:.4f}")
     ax.set_yscale("log")
-    ax.set_xlabel("rank (descending rho)")
-    ax.set_ylabel("activation rate at closing positions (log)")
+    ax.set_xlabel(f"rank (descending {args.score_mode} score)")
+    ax.set_ylabel("score at closing positions (log)")
     ax.set_title(
-        f"RTAQ termination experts — {args.knee_method}\n"
+        f"RTAQ termination experts — {args.knee_method}"
+        f" [{args.score_mode}]\n"
         f"closed {n_closed}/{n_total} seqs, selected {n_selected} "
         f"({100.0 * n_selected / flat.numel():.2f}%)"
     )
@@ -180,11 +214,11 @@ def main():
 
     ax2 = axes[1]
     im = ax2.imshow(
-        rho.numpy(), aspect="auto", cmap="viridis", origin="lower"
+        score.numpy(), aspect="auto", cmap="viridis", origin="lower"
     )
     ax2.set_xlabel("expert id")
     ax2.set_ylabel("layer")
-    ax2.set_title("rho heatmap (layer x expert)")
+    ax2.set_title(f"{args.score_mode} heatmap (layer x expert)")
     fig.colorbar(im, ax=ax2, fraction=0.046)
     fig.tight_layout()
     ppath = os.path.join(args.work, "termination_knee.png")
